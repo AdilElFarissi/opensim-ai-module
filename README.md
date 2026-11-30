@@ -318,6 +318,5 @@ In all cases, this module contain the base for more dev around... and was wrote 
 - USDT ETH Network: 0xa3E82b8D653Db863dBB557C8Ed8A01f6570bd990
 - USDT SOL Network: 4NzQh2wW8yxsmQzs5mVdQaaRkcpvvuonj439sQ67DgDv
 - DOGE: DFPrdKUtYJS8jqPpmECypdQPumCykK5jHp
-- XMR: 4AEJf5HiQkiiafQRzV2gmfJjUHEKUSgetjb7bqn7fQQ7GfJe21nmE29GMBhV1z6pvC45yVKVkvAH97cp4bkPpJHH4m3gZfQ
 
 **Enjoy :)**
