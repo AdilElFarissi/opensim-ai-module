@@ -340,7 +340,7 @@ namespace OpenSim.Region.OptionalModules.AI
                     return;
                 }
 
-                if(m_AllowPublicChat && !IsEstateOwner(scene, e.Sender.AgentId))
+                if(!m_AllowPublicChat && !IsEstateOwner(scene, e.Sender.AgentId))
                 {
                     scene.SimChat(Utils.StringToBytes("\nSorry, the AI service is disabled in the public chat!.\nPlease, try the private chat using (@AI: private)."), ChatTypeEnum.Owner, 0, e.Position, chatBotName, e.SenderUUID, false);
                     return;
