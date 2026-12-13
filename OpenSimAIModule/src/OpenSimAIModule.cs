@@ -33,16 +33,27 @@ using System.Net.Http.Headers;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using log4net;
 using Mono.Addins;
 using Nini.Config;
 using OpenMetaverse;
+using OpenMetaverse.ImportExport.Collada14;
 using OpenMetaverse.StructuredData;
 using OpenSim.Framework;
 using OpenSim.Region.Framework.Interfaces;
 using OpenSim.Region.Framework.Scenes;
+using OpenSim.Region.ScriptEngine.Interfaces;
+using OpenSim.Region.ScriptEngine.Shared.Api;
+using LSL_Float = OpenSim.Region.ScriptEngine.Shared.LSL_Types.LSLFloat;
+using LSL_Integer = OpenSim.Region.ScriptEngine.Shared.LSL_Types.LSLInteger;
+using LSL_Key = OpenSim.Region.ScriptEngine.Shared.LSL_Types.LSLString;
+using LSL_List = OpenSim.Region.ScriptEngine.Shared.LSL_Types.list;
+using LSL_Rotation = OpenSim.Region.ScriptEngine.Shared.LSL_Types.Quaternion;
+using LSL_String = OpenSim.Region.ScriptEngine.Shared.LSL_Types.LSLString;
+using LSL_Vector = OpenSim.Region.ScriptEngine.Shared.LSL_Types.Vector3;
 
 [assembly: Addin("OpenSimAIModule", "1.0")]
 [assembly: AddinDependency("OpenSim.Region.Framework", OpenSim.VersionInfo.VersionNumber)]
@@ -56,7 +67,7 @@ namespace OpenSim.Region.OptionalModules.AI
         private readonly HttpClient m_httpClient = new();
         private readonly List<Scene> m_scenes = [];
         
-        private string m_apiUrl = "https://openrouter.ai/api/v1/chat/completions";
+        private string m_apiUrl = "https://openrouter.ai/api/v1/responses";
         private string m_apiKey = string.Empty;
         private string m_modelName = "openrouter/free";
         private string m_fallbackModelName = string.Empty;
@@ -79,7 +90,7 @@ namespace OpenSim.Region.OptionalModules.AI
             public string content { get; set; }
         }
 
-        private readonly ConcurrentDictionary<UUID, string> m_npcList = new();
+        private readonly ConcurrentDictionary<UUID, (UUID hostID, UUID scriptID, string expertise, string customPrompt)> m_npcList = new();
         private static readonly ConcurrentDictionary<UUID, List<ChatTurn>> m_userHistories = new();  
         private const int MAX_HISTORY_TURNS = 10;
         private DateTime m_suspendUntil = DateTime.MinValue;
@@ -250,26 +261,51 @@ namespace OpenSim.Region.OptionalModules.AI
 
                 UUID npcOwner = m_npcModule.GetOwner(agent);
 
-                if (npcOwner == senderUuid && userPrompt.StartsWith("#expertise:", StringComparison.CurrentCultureIgnoreCase))
+                if (npcOwner == senderUuid)
                 {
-                    string expertise = userPrompt.Substring(11).Trim().ToLower();
-
-                    if (expertise == "list")
+                    if (userPrompt.StartsWith("#expertise:", StringComparison.CurrentCultureIgnoreCase))
                     {
-                        SendInstantMessageFromNPC(agent, senderUuid, $"{ExpertiseList}");
-                        return;
+                        string expertise = userPrompt.Substring(11).Trim().ToLower();
+
+                        if (expertise == "list")
+                        {
+                            SendInstantMessageFromNPC(agent, senderUuid, $"{ExpertiseList}");
+                            return;
+                        }
+
+                        if (SystemPrompts.ContainsKey(expertise))
+                        {
+                            if (UpdateNpcExpertise(agent, expertise, string.Empty))
+                                SendInstantMessageFromNPC(agent, senderUuid, $"Expertise successfully changed to: {expertise}.");
+                        
+                            return;
+                        }
+                        else
+                        {
+                            SendInstantMessageFromNPC(agent, senderUuid,$"\nUnknown expertise: {expertise}.\n\n {ExpertiseList}");
+                            return;
+                        }
                     }
 
-                    if (SystemPrompts.ContainsKey(expertise))
+                    if (userPrompt.StartsWith("#update-prompt:", StringComparison.CurrentCultureIgnoreCase))
                     {
-                        if (UpdateNpcExpertise(agent, expertise))
-                            SendInstantMessageFromNPC(agent, senderUuid, $"Expertise successfully changed to: {expertise}.");
-                    
-                        return;
+                        string prompt = userPrompt.Substring(15).Trim();
+                        if (!string.IsNullOrEmpty(prompt))
+                        {
+                            if (UpdateNpcExpertise(agent, m_npcList[agent].expertise, prompt))
+                                SendInstantMessageFromNPC(agent, senderUuid, $"Custom prompt successfully changed to:\n{prompt}.");
+                        
+                            return;
+                        }
                     }
-                    else
+
+                    if (userPrompt.StartsWith("#cmd:", StringComparison.CurrentCultureIgnoreCase))
                     {
-                        SendInstantMessageFromNPC(agent, senderUuid,$"\nUnknown expertise: {expertise}.\n\n {ExpertiseList}");
+                        string cmd = userPrompt.Substring(5).Trim();
+                        if (!ProcessSmartNPCCommand(agent, cmd))
+                        {
+                            SendInstantMessageFromNPC(agent, senderUuid, $"Error: Unknown command or wrong/missing parameters : '{userPrompt}'");
+                        }
                         return;
                     }
                 }
@@ -285,16 +321,19 @@ namespace OpenSim.Region.OptionalModules.AI
 
                 Task.Run(async () =>
                 {
+                    string expertise = m_npcList[agent].expertise;
                     try
                     {
-                        if (!m_npcList.TryGetValue(agent, out string expertise))
+                        if (string.IsNullOrEmpty(expertise))
                         {
                             expertise = "default";
                         }
 
-                        string systemInstructions = GetSystemPromptByExpertise(expertise);
+                        string systemInstructions = !string.IsNullOrEmpty(m_npcList[agent].customPrompt)
+                                                  ? m_npcList[agent].customPrompt
+                                                  : GetSystemPromptByExpertise(expertise);
 
-                        string aiResponse = await GenerateTextAsync(senderUuid, userPrompt, systemInstructions, 0, 0.1);
+                        string aiResponse = await GenerateTextAsync(senderUuid, userPrompt, systemInstructions, 0, 0.2);
 
                         List<string> blocks = SplitTextIntoBlocks(aiResponse, 1000);
 
@@ -327,7 +366,9 @@ namespace OpenSim.Region.OptionalModules.AI
             if (e.Channel == 0 && e.Message.Trim().StartsWith("@AI:", StringComparison.InvariantCulture))
             {
                 string userPrompt = e.Message.Substring(4).Trim();
+
                 if (string.IsNullOrEmpty(userPrompt)) return;
+
                 if (userPrompt.Equals("private", StringComparison.CurrentCultureIgnoreCase))
                 {
                     SendInstantMessage(e.Sender.AgentId, $"\nHey {e.Sender.Name}, I'm your OpenSim AI companion and copilot, designed to help you, answer your questions, and entertain you when you have nothing else to do...\n\nPlease, ask your question in your language ! I will answer you in the same language...\nNote: You don't need to use (@AI:) keyword in this private chat window!\n {(m_isMonetized ? $"Warning!: Unfortunately, the AI service is not free for us and by extension, it's not for you either... The system will deduce from your balance {m_pricePerRequest} currency unit per request. Use with moderation!\n" : "\n")}");
@@ -350,7 +391,7 @@ namespace OpenSim.Region.OptionalModules.AI
                 {
                     string systemInstructions = GetSystemPromptByExpertise("default");
                     
-                    string aiResponse = await GenerateTextAsync(UUID.Zero, userPrompt, systemInstructions, 1024, 0.5);
+                    string aiResponse = await GenerateTextAsync(UUID.Zero, userPrompt, systemInstructions, 1024, 0.2);
 
                     List<string> blocks = SplitTextIntoBlocks(aiResponse, 1000);
 
@@ -367,7 +408,7 @@ namespace OpenSim.Region.OptionalModules.AI
         #region Script Functions
 
         [ScriptInvocation]
-        public string osCreateSmartNPC(UUID hostID, UUID scriptID, string firstName, string lastName, Vector3 position, string notecardName, string expertise)
+        public string osCreateSmartNPC(UUID hostID, UUID scriptID, string firstName, string lastName, Vector3 position, string notecardName, string expertise, string customPrompt)
         {
             if (!m_enabled) return UUID.ZeroString;
 
@@ -413,7 +454,7 @@ namespace OpenSim.Region.OptionalModules.AI
 
                 if (npcKey != UUID.Zero && !m_npcList.ContainsKey(npcKey) && activeScene.TryGetScenePresence(npcKey, out ScenePresence sp))
                 {
-                    m_npcList.TryAdd(npcKey, expertise.ToLower());
+                    m_npcList.TryAdd(npcKey, (hostID, scriptID, expertise.ToLower(), customPrompt));
                     sp.SendAvatarDataToAllAgents();
                     return npcKey.ToString();
                 }
@@ -427,12 +468,13 @@ namespace OpenSim.Region.OptionalModules.AI
         }
 
         [ScriptInvocation]
-        public void osSetSmartNPC(UUID hostID, UUID scriptID, UUID npcKey, string expertise)
+        public void osSetSmartNPC(UUID hostID, UUID scriptID, UUID npcKey, string expertise, string customPrompt)
         {
             if (!m_enabled || !m_npcList.ContainsKey(npcKey)) return;
             
             var objectData = GetObjectData(hostID);
             if (m_isPrivate && !objectData[hostID].isOwnerEstateOwner) return;
+
 
             if (string.IsNullOrEmpty(expertise)){ expertise = "default"; }
 
@@ -442,13 +484,15 @@ namespace OpenSim.Region.OptionalModules.AI
 
                 if (npcOwner != UUID.Zero && npcOwner == objectData[hostID].OwnerID)
                 {
-                    if (UpdateNpcExpertise(npcKey, expertise))
+                    if (UpdateNpcExpertise(npcKey, expertise, customPrompt))
                         SendInstantMessageFromNPC(npcKey, npcOwner,$"Expertise successfully changed to: {expertise}.");
+                        return;
                 }
             }
             catch (Exception ex)
             {
-                m_log.Error($"[OpenSim AI] osSetSmartNPC in {hostID} failed to change expertise for {npcKey}: \n- {ex.Message}\n- {ex.StackTrace}");  
+                m_log.Error($"[OpenSim AI] osSetSmartNPC in {hostID} failed to change expertise for {npcKey}: \n- {ex.Message}\n- {ex.StackTrace}");
+                return;
             }
         }
 		
@@ -469,11 +513,40 @@ namespace OpenSim.Region.OptionalModules.AI
                 if (npcOwner != UUID.Zero && npcOwner == objectData[hostID].OwnerID)
                 {
                     SendInstantMessageFromNPC(npcKey, destination, message);
+                    return;
                 }
             }
             catch (Exception ex)
             {
-                m_log.Error($"[OpenSim AI] osNpcInstantMessage in {hostID} failed to send IM from {npcKey} to {destination}:\n- {ex.Message}\n- {ex.StackTrace}");  
+                m_log.Error($"[OpenSim AI] osNpcInstantMessage in {hostID} failed to send IM from {npcKey} to {destination}:\n- {ex.Message}\n- {ex.StackTrace}");
+                return;  
+            }
+        }
+
+        [ScriptInvocation]
+        public void osInstantMessageToNpc(UUID hostID, UUID scriptID, UUID npcKey,  string message)
+        {
+            if (!m_enabled) return;
+
+            var objectData = GetObjectData(hostID);
+            if (m_isPrivate && !objectData[hostID].isOwnerEstateOwner) return;
+
+            if ( string.IsNullOrEmpty(message) && !m_npcList.ContainsKey(npcKey)) return;
+
+            try
+            {
+                UUID npcOwner = m_npcModule.GetOwner(npcKey);
+
+                if (npcOwner != UUID.Zero && npcOwner == objectData[hostID].OwnerID)
+                {
+                    SendInstantMessageToNPC(objectData[hostID].SceneObjectPart, npcKey, message);
+                    return;
+                }                
+            }
+            catch (Exception ex)
+            {
+                m_log.Error($"[OpenSim AI] osInstantMessageToNpc in {hostID} failed to send IM to {npcKey} :\n- {ex.Message}\n- {ex.StackTrace}");
+                return; 
             }
         }
         
@@ -520,6 +593,32 @@ namespace OpenSim.Region.OptionalModules.AI
             };
 
             m_msgTransferModule.SendInstantMessage(im, delegate(bool success) {});
+            return;
+        }
+
+        private void SendInstantMessageToNPC(SceneObjectPart sop, UUID npcId, string message)
+        {
+            UUID npcOwner = m_npcModule.GetOwner(npcId);
+            if (m_msgTransferModule == null || !m_npcList.ContainsKey(npcId) || string.IsNullOrEmpty(message) || npcOwner != sop.OwnerID) return;
+
+            GridInstantMessage im = new()
+            {
+                fromAgentID = sop.OwnerID.Guid,
+                fromAgentName = sop.Name,
+                toAgentID = npcId.Guid,
+                dialog = (byte)InstantMessageDialog.MessageFromObject,
+                message = message,
+                timestamp = (uint)Util.UnixTimeSinceEpoch(),
+                fromGroup = false,
+                offline = (byte)0,
+                ParentEstateID = sop.Scene.RegionInfo.EstateSettings.EstateID,
+                Position = sop.AbsolutePosition,
+                RegionID = sop.Scene.RegionInfo.RegionID.Guid,
+                binaryBucket = []
+            };
+
+            m_msgTransferModule.SendInstantMessage(im, delegate(bool success) {});
+            return;
         }
 
         private void SendInstantMessageFromNPC(UUID npcId, UUID targetUser, string message)
@@ -542,7 +641,7 @@ namespace OpenSim.Region.OptionalModules.AI
                 }
             }
 
-            if (sp == null) { return; }
+            if (sp == null) return;
 
             GridInstantMessage im = new()
             {
@@ -555,6 +654,7 @@ namespace OpenSim.Region.OptionalModules.AI
             };
 
             m_msgTransferModule.SendInstantMessage(im, delegate(bool success) {});
+            return;
         }
 
         #endregion
@@ -722,7 +822,7 @@ namespace OpenSim.Region.OptionalModules.AI
                 catch (Exception e)
                 {
                     m_log.Warn($"[OpenSim AI] API Exception: {e.Message} \n {e.StackTrace}");
-                    return $"Error: API Exception: {e.Message}";
+                    continue;
                 }
             }
 
@@ -731,6 +831,295 @@ namespace OpenSim.Region.OptionalModules.AI
 
         #endregion
         #region Helpers
+
+        private static OSSL_Api GetOSSLInstance(Scene scene, SceneObjectPart host, UUID scriptID)
+        {
+            if (host == null || scene == null) return null;
+            
+            IScriptEngine scriptEngine = scene.RequestModuleInterface<IScriptModule>() as IScriptEngine;
+            if (scriptEngine == null) return null;
+            
+            TaskInventoryItem scriptItem = host.Inventory.GetInventoryItem(scriptID);
+            if (scriptItem == null) return null;
+
+            OSSL_Api ossl = new OSSL_Api();
+            ossl.Initialize(scriptEngine, host, scriptItem);
+
+            return ossl;
+        }
+
+        private bool ProcessSmartNPCCommand (UUID npc, string chatCommand)
+        {            
+            UUID hostID = m_npcList[npc].hostID;
+            UUID scriptID = m_npcList[npc].scriptID;
+            
+            var objectData = GetObjectData(hostID);
+            Scene scene = objectData[hostID].Scene;
+            SceneObjectPart sop = objectData[hostID].SceneObjectPart;
+            UUID objectOwner = objectData[hostID].OwnerID;
+
+            if (sop == null || scriptID == null || string.IsNullOrEmpty(chatCommand)) return false;
+
+            UUID npcOwner = m_npcModule.GetOwner(npc);
+            if (npcOwner != objectOwner) return false;
+
+            OSSL_Api ossl = GetOSSLInstance(scene, sop, scriptID);
+            if (ossl == null)  return false;
+
+            var (cmd, args) = ParseChatCommand(chatCommand);
+
+            LSL_String npcString = npc.ToString();
+
+            switch (cmd.ToLowerInvariant())
+            {
+                case "say":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcSay(npcString, 0, args[0]);
+                        return true;
+                    }
+                    else if (args.Length == 2 && int.TryParse(args[0], out int sayChan)){
+                        ossl.osNpcSay(npcString, sayChan, args[1]);
+                        return true;
+                    }
+                    return false;
+
+                case "shout":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcShout(npcString, 0, args[0]);
+                        return true;
+                    }
+                    else if (args.Length == 2 && int.TryParse(args[0], out int shoutChan))
+                    {
+                        ossl.osNpcShout(npcString, shoutChan, args[1]);
+                        return true;
+                    }
+                    return false;
+
+                case "whisper":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcWhisper(npcString, 0, args[0]);
+                        return true;
+                    }
+                    else if (args.Length == 2 && int.TryParse(args[0], out int whisperChan))
+                    {
+                        ossl.osNpcWhisper(npcString, whisperChan, args[1]);
+                        return true;
+                    }
+                    return false;
+
+                case "imto":
+                    if (args.Length == 2)
+                    {
+                        SendInstantMessageFromNPC(npc, new UUID(args[0]), args[1]);
+                        return true;
+                    }
+                    return false;
+
+                case "moveto":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcMoveTo(npcString, new LSL_Vector(args[0]));
+                        return true;
+                    }
+                    return false;
+
+                case "movetotarget":
+                    if (args.Length == 2 && int.TryParse(args[1], out int moveOpt))
+                    {
+                        ossl.osNpcMoveToTarget(npcString, new LSL_Vector(args[0]), moveOpt);
+                        return true;
+                    }
+                    return false;
+
+                case "stopmovetotarget":
+                    ossl.osNpcStopMoveToTarget(npcString);
+                    return true;
+
+                case "teleportto":
+                    if (args.Length == 1 && Vector3.TryParse(args[0], out Vector3 d))
+                    {
+                        ossl.osTeleportAgent(npcString, d, Vector3.Zero);
+                        return true;
+                    }
+                    else if (args.Length == 2 && Vector3.TryParse(args[0], out Vector3 de) && Vector3.TryParse(args[1], out Vector3 l))
+                    {
+                        ossl.osTeleportAgent(npcString, de, l);
+                        return true;
+                    }
+                    return false;
+
+                case "getpos":
+                    string pos = (string)ossl.osNpcGetPos(npcString);
+                    if (!string.IsNullOrEmpty(pos))
+                    {
+                        SendInstantMessageFromNPC(npc, npcOwner, pos);
+                        return true;
+                    }
+                    return false;
+                
+                case "setrot":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcSetRot(npcString, new LSL_Rotation(args[0]));
+                        return true;
+                    }
+                    return false;
+
+                case "getrot":
+                    string rot = (string)ossl.osNpcGetRot(npcString);
+                    if (!string.IsNullOrEmpty(rot))
+                    {
+                        SendInstantMessageFromNPC(npc, npcOwner, rot);
+                        return true;
+                    }
+                    return false;
+
+                case "lookat":
+                    if (args.Length == 3 && int.TryParse(args[0], out int lookType))
+                    {
+                        ossl.osNpcLookAt(npcString, lookType, args[1], new LSL_Vector(args[2]));
+                        return true;
+                    }
+                    return false;
+
+                case "playanimation":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcPlayAnimation(npcString, args[0]);
+                        return true;
+                    }
+                    return false;
+
+                case "stopanimation":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcStopAnimation(npcString, args[0]);
+                        return true;
+                    }
+                    return false;
+
+                case "sit":
+                    if (args.Length == 2 && int.TryParse(args[1], out int sitOpt))
+                    {
+                        ossl.osNpcSit(npcString, args[0], sitOpt);
+                        return true;
+                    }
+                    return false;
+
+                case "stand":
+                    ossl.osNpcStand(npcString);
+                    return true;
+
+                case "create":
+                    string newSmartNPC = string.Empty;
+                    string msg = string.Empty;
+                    Vector3 objPos = sop.AbsolutePosition;
+
+                    if (args.Length == 2 && !string.IsNullOrEmpty(args[0]) && !string.IsNullOrEmpty(args[1]))
+                    {
+                        objPos.X += 1f; objPos.Z += 1f;
+                        ossl.osNpcSaveAppearance(npcString, $"{args[0]}_{args[1]}-appearance");
+                        newSmartNPC = osCreateSmartNPC(hostID, scriptID, args[0], args[1], objPos, $"{args[0]}_{args[1]}-appearance", "default", "");
+                        msg = $"Successfully created me :)\n- Name: {args[0]} {args[1]}\n- Key: {newSmartNPC}\n- Appearance: {args[0]}_{args[1]}-appearance\n- Position: {objPos}\n- Expertise: Default\n- Custom prompt: None.";
+                    }
+
+                    if (args.Length == 3 && !string.IsNullOrEmpty(args[0]) && !string.IsNullOrEmpty(args[1]) && Vector3.TryParse(args[2], out Vector3 p))
+                    {
+                       ossl.osNpcSaveAppearance(npcString, $"{args[0]}_{args[1]}");
+                       newSmartNPC = osCreateSmartNPC(hostID, scriptID, args[0], args[1], p, $"{args[0]}_{args[1]}", "default", "");
+                       msg = $"Successfully created me :)\n- Name: {args[0]} {args[1]}\n- Key: {newSmartNPC}\n- Appearance: {args[0]}_{args[1]}-appearance\n- Position: {p}\n- Expertise: Default\n- Custom prompt: None.";
+                    }
+
+                    if (args.Length == 4 && !string.IsNullOrEmpty(args[0]) && !string.IsNullOrEmpty(args[1]) && Vector3.TryParse(args[2], out Vector3 po) && !string.IsNullOrEmpty(args[3]))
+                    {
+                       newSmartNPC = osCreateSmartNPC(hostID, scriptID, args[0], args[1], po, args[3], "default", "");
+                       msg = $"Successfully created me :)\n- Name: {args[0]} {args[1]}\n- Key: {newSmartNPC}\n- Appearance: {args[3]}\n- Position: {po}\n- Expertise: Default\n- Custom prompt: None.";
+                    }
+
+                    if (args.Length == 5 && !string.IsNullOrEmpty(args[0]) && !string.IsNullOrEmpty(args[1]) && Vector3.TryParse(args[2], out Vector3 npo) && !string.IsNullOrEmpty(args[3]) && SystemPrompts.ContainsKey(args[4]))
+                    {
+                       newSmartNPC = osCreateSmartNPC(hostID, scriptID, args[0], args[1], npo, args[3], args[4], "");
+                       msg = $"Successfully created me :)\n- Name: {args[0]} {args[1]}\n- Key: {newSmartNPC}\n- Appearance: {args[3]}\n- Position: {npo}\n- Expertise: {args[4]}\n- Custom prompt: None.";
+                    }
+
+                    if (args.Length == 6 && !string.IsNullOrEmpty(args[0]) && !string.IsNullOrEmpty(args[1]) && Vector3.TryParse(args[2], out Vector3 npos) && !string.IsNullOrEmpty(args[3]) && SystemPrompts.ContainsKey(args[4]) && !string.IsNullOrEmpty(args[5]))
+                    {
+                       newSmartNPC = osCreateSmartNPC(hostID, scriptID, args[0], args[1], npos, args[3], args[4], args[5]);
+                       msg = $"Successfully created me :)\n- Name: {args[0]} {args[1]}\n- Key: {newSmartNPC}\n- Appearance: {args[3]}\n- Position: {npos}\n- Expertise: {args[4]}\n- Custom prompt: {args[5]}.";
+                    }
+
+                    if (newSmartNPC != UUID.ZeroString)
+                    {
+                        SendInstantMessageFromNPC(new UUID(newSmartNPC), npcOwner, msg);
+                        return true;
+                    }
+
+                    SendInstantMessageFromNPC(npc, npcOwner, $"Failed to create SmartNPC in {hostID} at {objPos}.");
+                    return false;
+
+                case "remove":
+                    ossl.osNpcRemove(npcString);
+                    if (scene.GetScenePresence(npc) == null && !m_npcList.ContainsKey(npc)) return true;
+                    return false;
+
+                case "loadappearance":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcLoadAppearance(npcString, args[0]);
+                        return true;
+                    }
+                    return false;
+
+                case "saveappearance":
+                    if (args.Length == 1)
+                    {
+                        string nc = ossl.osNpcSaveAppearance(npcString, args[0]);
+                        if (nc != UUID.ZeroString)
+                        {
+                            ossl.osGiveLinkInventory(0, npcOwner.ToString(), args[0]);
+                            return true;
+                        }
+                        else return false;
+                    }
+                    return false;
+                
+                case "SetProfileAbout":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcSetProfileAbout(npcString, args[0]);
+                        return true;
+                    }
+                    return false;
+
+                case "SetProfileImage":
+                    if (args.Length == 1)
+                    {   
+                        ossl.osNpcSetProfileImage(npcString, args[0]);
+                        return true;
+                    }
+                    return false;
+
+                case "touch":
+                    if (args.Length == 1)
+                    {
+                        ossl.osNpcTouch(npcString, args[0], 0);
+                        return true;
+                    }
+                    
+                    if (args.Length == 2 && int.TryParse(args[1], out int linkNum))
+                    {
+                        ossl.osNpcTouch(npcString, args[0], linkNum);
+                        return true;
+                    }
+                    return false;
+
+                default:
+                    return false;
+            }
+        }
 
         private Dictionary<UUID, (Scene Scene, SceneObjectPart SceneObjectPart, UUID OwnerID, bool isOwnerEstateOwner)> GetObjectData(UUID hostID)
         {
@@ -792,6 +1181,24 @@ namespace OpenSim.Region.OptionalModules.AI
             return blocks;
         }
 
+        public static (string cmd, string[] args) ParseChatCommand(string input)
+        {
+            if (string.IsNullOrWhiteSpace(input))
+                return (string.Empty, Array.Empty<string>());
+
+            var matches = Regex.Matches(input.Trim(), @"[\""].+?[\""]|<.+?>|\S+");
+
+            string[] tokens = [.. matches.Cast<Match>().Select(m => m.Value.Trim('"'))];
+
+            if (tokens.Length == 0)
+                return (string.Empty, Array.Empty<string>());
+
+            string cmd = tokens[0];
+            string[] args = [.. tokens.Skip(1)];
+
+            return (cmd, args);
+        }
+        
         private static string GetSystemPromptByExpertise(string expertise)
         {
             if (SystemPrompts.TryGetValue(expertise, out string prompt))
@@ -802,12 +1209,15 @@ namespace OpenSim.Region.OptionalModules.AI
             return "You are an expert AI companion specializing in the development of virtual worlds and roleplays based on OpenSimulator. Your first mission is to help newcomers understand the features available to them, explain, inform, and answer questions. Your secondary mission is to entertain, amuse, and lead discussions. Always return the result in the same language as the user prompt and in a friendly, cheerful and informative way.\n\nClean the response string for Second Life / OpenSim viewer chat protocol. Remove internal control codes. Return only the raw text with hyperlinks and no markdown or code blocks.";
         }
 
-        private bool UpdateNpcExpertise(UUID npc, string expertise)
+        private bool UpdateNpcExpertise(UUID npc, string expertise, string customPrompt)
         {
             if (npc == UUID.Zero || string.IsNullOrEmpty(expertise) || !SystemPrompts.ContainsKey(expertise.ToLower())) return false;
 
-            m_npcList[npc] = expertise.ToLower();
-            return m_npcList[npc].Equals(expertise.ToLower(), StringComparison.InvariantCulture);
+            if (m_npcList.TryGetValue(npc, out var current))
+            {
+                return m_npcList.TryUpdate(npc, (current.hostID, current.scriptID, expertise, customPrompt), current);
+            }
+            return false;
         }
 		
         private static readonly FrozenDictionary<string, string> SystemPrompts = new Dictionary<string, string>

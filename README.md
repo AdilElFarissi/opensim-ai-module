@@ -1,4 +1,4 @@
-# OpenSim AI Integration Module v0.2
+# OpenSim AI Integration Module v0.3
 
 This module seamlessly transforms standard viewer public/private chats and classic NPCs into advanced, interactive AI clients. By leveraging the [OpenRouter](https://openrouter.ai/) API and its extensive ecosystem of services, it bridges the gap between virtual worlds and modern generative AI models. Whether you want to provide helpful automated assistants for your grid's residents or deploy dynamic, domain-specific smart characters, this module delivers a robust, scalable, and highly customizable solution.
 
@@ -12,8 +12,8 @@ To use this integration, you have to:
 * **Private & Public Service:** Configure the module to restrict access to the estate owner or open the AI service to all residents and visitors.
 * **AI Assistant:** Automatically launches a persistent private chat window with the AI assistant upon login or teleportation to any module-enabled instance.
 * **Public & Private Chat:** Interact with the AI in public chat by prefixing requests with the `@AI:` keyword, or initiate a private session using `@AI: private`.
-* **OSSL SmartNPCs:** Unlike standard NPCs, SmartNPCs dynamically process and respond to queries sent via Instant Message (IM) by relaying AI responses.
-* **Specialized SmartNPCs:** Leverage OpenRouter's architecture to deploy domain-specific NPCs, such as dedicated assistants for scripting, economics, or event management.
+* **OSSL SmartNPCs:** Unlike standard NPCs, SmartNPCs dynamically process and respond to queries sent via Instant Message (IM) by relaying AI responses. The SmartNPC owner can also set and control her/his SmartNPC using IMs commands.
+* **Specialized SmartNPCs:** Leverage OpenRouter's architecture to deploy domain-specific NPCs, such as dedicated assistants for scripting, economics, event management... or set your own **system** prompt.
 * **Monetization Support:** Toggle between a completely free-to-use tier or implement a pay-per-request model to generate ecosystem revenue.
 
 
@@ -45,6 +45,7 @@ Launch your OpenSim server normally and log into the grid. Your new AI assistant
 
 * **Public Chat:** Ask questions in the public channel by prefixing your message with the `@AI:` keyword (e.g., `@AI: what is the hypergrid?`). For cultural and community reasons, the public chat is completely free (non-monetized) and stateless (conversations are not cached). You can also launch a private session by typing `@AI: private` in the public chat.
 * **Private Chat:** Unlike public interactions, the private chat caches your conversation history in memory. This enables long, chained, and highly contextual discussions. You do not need to use the `@AI:` prefix here. To start a new conversation topic, type `reset` or `clear` to purge the session cache. Private chat access can be configured as either free or monetized.
+* **Private Chat (Admin):** Control the SmartNPC using the keyword `#cmd:` and set it using `#expertise:`.
 
 ### Using OSSL and SmartNPCs
 
@@ -73,7 +74,7 @@ string systemPrompt = "You are a systems development engineer specialized in Ope
 string userPrompt = "Please, explain in detail the llParticleSystem() LSL function and its parameters.";
 
 integer maxTokens = 4096;
-float temperature = 0.5;
+float temperature = 0.2;
 
 default {
     state_entry() {
@@ -99,11 +100,11 @@ default {
 ```
 
 #### 2. osCreateSmartNPC
-SmartNPCs behave like regular owned NPCs but come with "a couple of extra neurons"... This function deploys specialized characters that can be interacted with directly via their Instant Message (IM) window (Right-Click > IM).
+SmartNPCs behave like regular owned NPCs but come with "a couple of extra neurons"... This function deploys specialized characters that can be interacted with and controlled directly via their Instant Message (IM) window (Right-Click > IM).
 
 **Syntax:**
 ```lsl
-key npc = osCreateSmartNPC(string firstName, string lastName, vector position, string notecardName, string expertise);
+key npc = osCreateSmartNPC(string firstName, string lastName, vector position, string notecardName, string expertise, string customPrompt);
 ```
 
 **Parameters:**
@@ -112,6 +113,7 @@ key npc = osCreateSmartNPC(string firstName, string lastName, vector position, s
 * `vector position`: The region coordinates where the SmartNPC will spawn.
 * `string notecardName`: The name of the appearance notecard to apply to the SmartNPC.
 * `string expertise`: The specialization field of the SmartNPC (leave as an empty string `""` for default behavior).
+* `string customPrompt`: Your own `System Prompt`. You can ask an AI to write one for you! or leave as an empty string `""` for default behavior.
 
 **Available Expertise Profiles:**
 * `default`: Generalist AI, highly proficient in OpenSim matters (similar to the default Assistant).
@@ -125,7 +127,11 @@ key npc = osCreateSmartNPC(string firstName, string lastName, vector position, s
 * `community`: Expert in events, scheduling, and group management.
 
 **In-World Chat Commands:**
-Owners can fetch the full list of expertise profiles by typing `#expertise: list` in the SmartNPC's IM window. To dynamically swap profiles, use `#expertise: {profile_name}` (e.g., `#expertise: scripting`).
+Owners can set and control their SmartNPCs using commands in the SmartNPC's IM window. The available commands are:
+* `#expertise: list`: Fetch the full list of expertise profiles.
+* `#expertise: {profile_name}`: Dynamically swap profiles (e.g., `#expertise: scripting`).
+* `#update-prompt: {your_system_prompt}`: Set or change your custom system prompt.
+* `#cmd: {instructions/parameters}`: Controls the SmartNPC using instructions and parameters. See [the full list](https://github.com/AdilElFarissi/opensim-ai-module/wiki/SmartNPC-Control-Command-Reference) for more infos.
 
 **Returns:** The `key` (UUID) of the newly created SmartNPC.
 
@@ -135,6 +141,7 @@ key npc = NULL_KEY;
 integer listener;
 integer channel = 9090;
 string expertise = "scripting";
+string customPrompt = "You are an enthusiastic and knowledgeable astrophysics professor. Your role is to explain physics, astronomy, and space phenomena clearly, accurately, and engagingly to visitors. Keep your answers concise, accessible, and adapted to the user's level.\n\nAlways return the result in the same language as the user prompt and in a friendly, cheerful and informative way.\n\nClean the response string for Second Life / OpenSim viewer chat protocol. Remove internal control codes. Return only the raw text with hyperlinks and no markdown or code blocks.";
 
 default {
     state_entry() {
@@ -152,8 +159,8 @@ default {
                 vector pos = llGetPos() + <1.0, 0.0, 1.0>;
                 osAgentSaveAppearance(id, "appearance");
 
-                // Create the SmartNPC using the owner appearance and "scripting" as expertise.
-                npc = osCreateSmartNPC("Smart", "NPC", pos, "appearance", expertise);
+                // Create the SmartNPC using the owner appearance, the "scripting" as expertise and your custom prompt if provided...
+                npc = osCreateSmartNPC("Smart", "NPC", pos, "appearance", expertise, customPrompt);
 
                 llListenRemove(listener);
             }
@@ -175,18 +182,21 @@ Allows developers to dynamically change an existing SmartNPC's expertise profile
 
 **Syntax:**
 ```lsl
-osSetSmartNPC(key npcKey, string expertise);
+osSetSmartNPC(key npcKey, string expertise, string customPrompt);
 ```
 
 **Parameters:**
 * `key npcKey`: The UUID of the active SmartNPC.
 * `string expertise`: One of the expertise keywords listed in the profile section above.
+* `string customPrompt`: Your own **System Prompt**. You can ask an AI to write one for you! or leave as an empty string `""` for default behavior.
 
 **Example:**
 ```lsl
 key npc = NULL_KEY;
 integer listener;
 integer channel = 9090;
+
+string customPrompt = "You are an enthusiastic and knowledgeable astrophysics professor. Your role is to explain physics, astronomy, and space phenomena clearly, accurately, and engagingly to visitors. Keep your answers concise, accessible, and adapted to the user's level.\n\nAlways return the result in the same language as the user prompt and in a friendly, cheerful and informative way.\n\nClean the response string for Second Life / OpenSim viewer chat protocol. Remove internal control codes. Return only the raw text with hyperlinks and no markdown or code blocks.";
 
 default {
     state_entry() {
@@ -203,7 +213,8 @@ default {
             if (msg == "Create") {
                 vector pos = llGetPos() + <1.0, 0.0, 1.0>;
                 osAgentSaveAppearance(id, "appearance");
-                npc = osCreateSmartNPC("Smart", "NPC", pos, "appearance", "scripting");
+                npc = osCreateSmartNPC("Smart", "NPC", pos, "appearance", "scripting", "");
+
                 llListenRemove(listener);
             } else if (msg == "Remove") {
                 osNpcRemove(npc);
@@ -212,8 +223,8 @@ default {
             } else if (msg == "Close") {
                 llListenRemove(listener);
             } else {
-                // Change the SmartNPC expertise...
-                osSetSmartNPC(npc, msg);
+                // Change the SmartNPC expertise or/and your custom prompt if provided...
+                osSetSmartNPC(npc, msg, customPrompt);
 
 				llListenRemove(listener);
             }
@@ -221,6 +232,7 @@ default {
     }
 }
 ```
+
 
 #### 4. osNpcInstantMessage
 Instructs the SmartNPC to proactively send an Instant Message (IM) to a specific avatar.
@@ -294,9 +306,9 @@ To keep the service balanced and sustainable, I recommend setting the request pr
 PricePerRequest = 1
 ```
 
-Additionally, assign the efficient [DeepSeek V4 Flash](https://openrouter.ai/deepseek/deepseek-v4-flash) model as your fallback solution:
+Additionally, assign the efficient [DeepSeek V4.1 Flash 1017](https://openrouter.ai/deepseek/deepseek-v4.1-flash-1017) model as your fallback solution:
 ```ini
-FallbackModelName = "deepseek/deepseek-v4-flash"
+FallbackModelName = "deepseek/deepseek-v4.1-flash-1017"
 ```
 
 
@@ -318,5 +330,6 @@ In all cases, this module contain the base for more dev around... and was wrote 
 - USDT ETH Network: 0xa3E82b8D653Db863dBB557C8Ed8A01f6570bd990
 - USDT SOL Network: 4NzQh2wW8yxsmQzs5mVdQaaRkcpvvuonj439sQ67DgDv
 - DOGE: DFPrdKUtYJS8jqPpmECypdQPumCykK5jHp
+- XMR: 4AEJf5HiQkiiafQRzV2gmfJjUHEKUSgetjb7bqn7fQQ7GfJe21nmE29GMBhV1z6pvC45yVKVkvAH97cp4bkPpJHH4m3gZfQ
 
 **Enjoy :)**
