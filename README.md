@@ -45,7 +45,13 @@ Launch your OpenSim server normally and log into the grid. Your new AI assistant
 
 * **Public Chat:** Ask questions in the public channel by prefixing your message with the `@AI:` keyword (e.g., `@AI: what is the hypergrid?`). For cultural and community reasons, the public chat is completely free (non-monetized) and stateless (conversations are not cached). You can also launch a private session by typing `@AI: private` in the public chat.
 * **Private Chat:** Unlike public interactions, the private chat caches your conversation history in memory. This enables long, chained, and highly contextual discussions. You do not need to use the `@AI:` prefix here. To start a new conversation topic, type `reset` or `clear` to purge the session cache. Private chat access can be configured as either free or monetized.
-* **Private Chat (Admin):** Control the SmartNPC using the keyword `#cmd:` and set it using `#expertise:`.
+* **Private Chat (Admin):** Owners can set and control their SmartNPCs using commands in the SmartNPC's IM window. The available commands are:
+
+	- `#expertise: list`: Fetch the full list of expertise profiles.
+	- `#expertise: {profile_name}`: Dynamically swap profiles (e.g., `#expertise: scripting`).
+	- `#update-prompt: {your_system_prompt}`: Set or change your custom system prompt.
+	- `#cmd: {instructions/parameters}`: Controls the SmartNPC using instructions and parameters. See [the full list](https://github.com/AdilElFarissi/opensim-ai-module/wiki/SmartNPC-Control-Command-Reference) for more infos.
+
 
 ### Using OSSL and SmartNPCs
 
@@ -125,13 +131,6 @@ key npc = osCreateSmartNPC(string firstName, string lastName, vector position, s
 * `environment`: Expert in scene customization, terraforming, and EEP/environment settings.
 * `economy`: Specialized in in-world economics, markets, and regional marketing.
 * `community`: Expert in events, scheduling, and group management.
-
-**In-World Chat Commands:**
-Owners can set and control their SmartNPCs using commands in the SmartNPC's IM window. The available commands are:
-* `#expertise: list`: Fetch the full list of expertise profiles.
-* `#expertise: {profile_name}`: Dynamically swap profiles (e.g., `#expertise: scripting`).
-* `#update-prompt: {your_system_prompt}`: Set or change your custom system prompt.
-* `#cmd: {instructions/parameters}`: Controls the SmartNPC using instructions and parameters. See [the full list](https://github.com/AdilElFarissi/opensim-ai-module/wiki/SmartNPC-Control-Command-Reference) for more infos.
 
 **Returns:** The `key` (UUID) of the newly created SmartNPC.
 
